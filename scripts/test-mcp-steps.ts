@@ -10,6 +10,7 @@
 import { config } from "dotenv";
 config({ path: ".env.local", quiet: true });
 process.env.DEBUG ??= "false"; // keep output readable; run with DEBUG=true to see the server logs
+process.env.OPEN_HOURS_TEST_TIME ??= "13:00"; // restaurants open, whatever the real time is
 
 let passed = 0;
 let failed = 0;

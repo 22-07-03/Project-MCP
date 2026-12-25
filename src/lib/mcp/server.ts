@@ -44,6 +44,8 @@ Rules:
 - Never place an order the user did not confirm. Never invent a confirmation_id.
 - The delivery address comes from the user's profile and cannot be changed through these tools.
 - If a request is ambiguous (unclear dish, restaurant or quantity), ask the user ONE short clarifying question instead of guessing.
+- If the user mentions an allergy or food to avoid that is not in their profile, pass it as avoid_allergens to search_restaurants AND add_to_cart.
+- Restaurants have opening hours (IST). If search says restaurants are closed right now, tell the user when they open; never claim a closed restaurant can deliver.
 - If a tool returns an error, explain it to the user in plain words and suggest an alternative (e.g. a dish without their allergen).`;
 }
 
@@ -164,8 +166,10 @@ export function createMcpServer(user: User): McpServer {
       description:
         "Add a dish (by id) to the user's cart. Refused with a clear error code if the dish has one of the " +
         "user's allergens (ALLERGEN_BLOCKED), breaks their diet (DIET_BLOCKED), the restaurant is closed " +
-        "(RESTAURANT_CLOSED) or in another city (OUT_OF_DELIVERY_AREA), or the cart already has another " +
-        "restaurant (CART_HAS_OTHER_RESTAURANT: ask the user before using replace_cart=true).",
+        "(RESTAURANT_CLOSED) or outside its opening hours (OUTSIDE_OPENING_HOURS), is in another city " +
+        "(OUT_OF_DELIVERY_AREA), or the cart already has another restaurant (CART_HAS_OTHER_RESTAURANT: ask " +
+        "the user before using replace_cart=true). If the user mentioned extra allergies in the chat that are " +
+        "not in their profile, pass them in avoid_allergens.",
       inputSchema: addToCartSchema.shape,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },

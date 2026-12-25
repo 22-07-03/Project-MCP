@@ -43,6 +43,12 @@ async function main() {
     console.error(`\nThe app is not reachable at ${BASE}. Start it first with: npm run dev`);
     process.exit(1);
   }
+  const { serverHoursProblem } = await import("./lib/open-hours");
+  const hoursProblem = await serverHoursProblem(BASE);
+  if (hoursProblem) {
+    console.error(`\n${hoursProblem}`);
+    process.exit(1);
+  }
 
   // ---- test users via the public test-token endpoint (exactly what the judges call)
   async function evalToken(profile: Record<string, unknown>) {

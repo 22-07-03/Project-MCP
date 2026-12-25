@@ -31,6 +31,12 @@ async function call(method: string, path: string, opts: { token?: string; body?:
 
 async function main() {
   console.log(`Testing ${BASE}\n`);
+  const { serverHoursProblem } = await import("./lib/open-hours");
+  const hoursProblem = await serverHoursProblem(BASE);
+  if (hoursProblem) {
+    console.error(hoursProblem);
+    process.exit(1);
+  }
 
   const tok = await call("POST", "/api/eval/token", {
     body: { diet: "veg", allergens: ["peanut"], city: "Bengaluru", budget: 500 },

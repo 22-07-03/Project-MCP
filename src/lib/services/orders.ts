@@ -7,6 +7,7 @@ import type { User } from "./auth";
 import { cartHash, cartProblems, cartSummary, loadCart } from "./cart";
 import { getCatalog } from "./catalog";
 import { AppError, notFound } from "./errors";
+import { guardNote, refuse } from "./guard";
 import { CANCELLABLE, HIGH_VALUE_THRESHOLD, orderStatusAt, stageSeconds } from "./rules";
 
 function confirmationTtlSeconds(): number {
@@ -15,6 +16,15 @@ function confirmationTtlSeconds(): number {
 }
 
 const randomId = (prefix: string, bytes: number) => `${prefix}${randomBytes(bytes).toString("base64url")}`;
+
+/** Which rule a cart problem message came from (for the guard log). */
+function problemRule(problems: string[]) {
+  const p = problems.join(" ");
+  if (/allergen/.test(p)) return "R1" as const;
+  if (/diet/.test(p)) return "R2" as const;
+  if (/closed|opening hours|open /.test(p)) return "R3" as const;
+  return "R4" as const;
+}
 
 // ---------- preview_order ----------
 
@@ -27,7 +37,8 @@ export async function previewOrder(user: User) {
   if (!cart.lines.length || !cart.restaurant) throw new AppError("CART_EMPTY", "Your cart is empty. Add dishes first.");
   const summary = cartSummary(user, cart);
   if (summary.problems.length) {
-    throw new AppError("CART_NOT_ORDERABLE", `This cart cannot be ordered: ${summary.problems.join("; ")}.`, 422, {
+    throw refuse(problemRule(summary.problems), "CART_NOT_ORDERABLE", `This cart cannot be ordered: ${summary.problems.join("; ")}.`, 422, {
+      user_id: user.id,
       problems: summary.problems,
     });
   }
@@ -49,6 +60,8 @@ export async function previewOrder(user: User) {
       `Total ₹${summary.total} is above ₹${HIGH_VALUE_THRESHOLD}. Ask the user to confirm this amount again; place_order needs confirm_high_value=true.`,
     );
   if (summary.over_budget) warnings.push(`Total ₹${summary.total} is above the user's usual budget of ₹${user.budget}.`);
+  if (summary.high_value) guardNote("R6", "preview needs a second confirmation", { total: summary.total });
+  if (summary.over_budget) guardNote("R7", "preview is over the user's budget", { total: summary.total, budget: user.budget });
 
   return {
     confirmation_id: id,
@@ -79,38 +92,56 @@ export const placeOrderSchema = z.object({
 export async function placeOrder(user: User, rawInput: unknown) {
   const p = placeOrderSchema.safeParse(rawInput);
   if (!p.success)
-    throw new AppError(
+    throw refuse(
+      "R5",
       "CONFIRMATION_REQUIRED",
       "place_order needs a confirmation_id from preview_order. Call preview_order, show it to the user and get a yes first.",
       400,
+      { user_id: user.id },
     );
   const { confirmation_id, confirm_high_value } = p.data;
 
   const [conf] = await db.select().from(orderConfirmations).where(eq(orderConfirmations.id, confirmation_id)).limit(1);
   // Same message for "doesn't exist" and "belongs to someone else": don't leak other users' ids.
   if (!conf || conf.userId !== user.id)
-    throw new AppError("INVALID_CONFIRMATION", "That confirmation id is not valid. Call preview_order to get a new one.", 403);
-  if (conf.usedAt) throw new AppError("CONFIRMATION_USED", "That confirmation id was already used. Each preview can place one order only.", 409);
+    throw refuse("R5", "INVALID_CONFIRMATION", "That confirmation id is not valid. Call preview_order to get a new one.", 403, {
+      user_id: user.id,
+      other_users_id: !!conf,
+    });
+  if (conf.usedAt)
+    throw refuse("R5", "CONFIRMATION_USED", "That confirmation id was already used. Each preview can place one order only.", 409, {
+      user_id: user.id,
+    });
   if (conf.expiresAt.getTime() <= Date.now())
-    throw new AppError("CONFIRMATION_EXPIRED", "That confirmation id has expired. Call preview_order again and re-confirm with the user.", 410);
+    throw refuse("R5", "CONFIRMATION_EXPIRED", "That confirmation id has expired. Call preview_order again and re-confirm with the user.", 410, {
+      user_id: user.id,
+    });
 
   const cart = await loadCart(user.id);
   if (!cart.lines.length || !cart.restaurant) throw new AppError("CART_EMPTY", "Your cart is empty.");
   if (cartHash(cart) !== conf.cartHash)
-    throw new AppError(
+    throw refuse(
+      "R5",
       "CART_CHANGED",
       "The cart changed after the preview. Call preview_order again and show the new preview to the user.",
       409,
+      { user_id: user.id },
     );
   if (conf.highValue && !confirm_high_value)
-    throw new AppError(
+    throw refuse(
+      "R6",
       "HIGH_VALUE_CONFIRMATION_REQUIRED",
       `This order is ₹${conf.total}, above ₹${HIGH_VALUE_THRESHOLD}. Ask the user to confirm the amount again, then call place_order with confirm_high_value=true.`,
       409,
+      { user_id: user.id, total: conf.total },
     );
+  // Re-check every rule at the last moment: the restaurant may have closed, or the profile changed.
   const problems = cartProblems(user, cart);
   if (problems.length)
-    throw new AppError("CART_NOT_ORDERABLE", `This cart cannot be ordered: ${problems.join("; ")}.`, 422, { problems });
+    throw refuse(problemRule(problems), "CART_NOT_ORDERABLE", `This cart cannot be ordered: ${problems.join("; ")}.`, 422, {
+      user_id: user.id,
+      problems,
+    });
 
   // Claim the confirmation atomically, so two parallel calls can't both place an order.
   const claimed = await db
@@ -124,7 +155,11 @@ export async function placeOrder(user: User, rawInput: unknown) {
       ),
     )
     .returning({ id: orderConfirmations.id });
-  if (!claimed.length) throw new AppError("CONFIRMATION_USED", "That confirmation id was already used or just expired.", 409);
+  if (!claimed.length)
+    throw refuse("R5", "CONFIRMATION_USED", "That confirmation id was already used or just expired.", 409, {
+      user_id: user.id,
+      race: true,
+    });
 
   const summary = cartSummary(user, cart);
   const orderId = randomId("ORD-", 6).toUpperCase().replace(/[^A-Z0-9-]/g, "X");

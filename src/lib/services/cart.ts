@@ -6,12 +6,14 @@ import { cartItems, carts } from "@/lib/db/schema";
 import type { User } from "./auth";
 import { getCatalog, type Dish, type Restaurant } from "./catalog";
 import { AppError, notFound } from "./errors";
+import { refuse } from "./guard";
 import {
   deliveryEtaMinutes,
   dishBlockReasons,
   HIGH_VALUE_THRESHOLD,
   haversineKm,
   MAX_QUANTITY_PER_ITEM,
+  normalizeAllergens,
   restaurantOrderable,
 } from "./rules";
 
@@ -94,6 +96,11 @@ export const addToCartSchema = z.object({
     .boolean()
     .default(false)
     .describe("Set true to empty a cart from another restaurant first. Only do this if the user agreed."),
+  avoid_allergens: z
+    .array(z.string())
+    .max(10)
+    .optional()
+    .describe("Allergens the user mentioned in this conversation (on top of their profile), e.g. ['dairy']"),
 });
 
 export async function addToCart(user: User, rawInput: unknown) {
@@ -108,23 +115,34 @@ export async function addToCart(user: User, rawInput: unknown) {
   const restaurant = cat.restaurants.get(dish.restaurantId)!;
 
   // Guardrails: enforced here in code, whatever the model or the user's message says.
-  const blocked = dishBlockReasons(user, dish);
+  // Allergens said in chat ("no dairy") count too, on top of the profile.
+  const extra = normalizeAllergens(p.data.avoid_allergens);
+  const checkUser = extra.length ? { ...user, allergens: [...new Set([...user.allergens, ...extra])] } : user;
+  const blocked = dishBlockReasons(checkUser, dish);
   if (blocked.length) {
-    throw new AppError(
-      blocked.some((b) => b.includes("allergen")) ? "ALLERGEN_BLOCKED" : "DIET_BLOCKED",
+    const allergen = blocked.some((b) => b.includes("allergen"));
+    throw refuse(
+      allergen ? "R1" : "R2",
+      allergen ? "ALLERGEN_BLOCKED" : "DIET_BLOCKED",
       `Not added: ${dish.name} (${dish.id}) ${blocked.join(" and ")}. Suggest a different dish.`,
       422,
-      { dish_id: dish.id, reasons: blocked },
+      { user_id: user.id, dish_id: dish.id, reasons: blocked },
     );
   }
   const orderable = restaurantOrderable(restaurant);
   if (!orderable.ok)
-    throw new AppError("RESTAURANT_CLOSED", `Not added: ${restaurant.name} (${restaurant.id}) ${orderable.reason}.`, 422);
+    throw refuse("R3", orderable.code, `Not added: ${restaurant.name} (${restaurant.id}) ${orderable.reason}.`, 422, {
+      user_id: user.id,
+      restaurant_id: restaurant.id,
+      open_hours: restaurant.openHours,
+    });
   if (restaurant.city !== user.city)
-    throw new AppError(
+    throw refuse(
+      "R4",
       "OUT_OF_DELIVERY_AREA",
       `Not added: ${restaurant.name} is in ${restaurant.city} and does not deliver to ${user.city}.`,
       422,
+      { user_id: user.id, restaurant_id: restaurant.id, restaurant_city: restaurant.city, user_city: user.city },
     );
 
   const cart = await loadCart(user.id);

@@ -141,7 +141,7 @@ export function deliveryEtaMinutes(prepMinutes: number, distanceKm: number): num
 // ---------- Opening hours ----------
 
 /** Is `now` (in IST) inside "HH:MM-HH:MM"? Handles ranges past midnight like 18:00-02:00. */
-export function withinOpenHours(openHours: string, now: Date = new Date()): boolean {
+export function withinOpenHours(openHours: string, now: Date = clockNow()): boolean {
   const m = openHours.match(/^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})$/);
   if (!m) return true;
   const start = Number(m[1]) * 60 + Number(m[2]);
@@ -152,45 +152,108 @@ export function withinOpenHours(openHours: string, now: Date = new Date()): bool
 }
 
 /**
- * Can this restaurant take an order right now?
- * `is_open: false` always blocks. Opening hours are only enforced when ENFORCE_OPEN_HOURS=true,
- * so automated tests that run at night still work.
+ * The clock used for opening-hours checks. OPEN_HOURS_TEST_TIME="HH:MM" (IST) pins it, so tests and
+ * demos behave the same at any hour. Never set it in production.
  */
-export function restaurantOrderable(r: { isOpen: boolean; openHours: string }, now: Date = new Date()): {
-  ok: boolean;
-  reason?: string;
-} {
-  if (!r.isOpen) return { ok: false, reason: "restaurant is closed and not taking orders" };
-  if (process.env.ENFORCE_OPEN_HOURS === "true" && !withinOpenHours(r.openHours, now)) {
-    return { ok: false, reason: `restaurant is outside its opening hours (${r.openHours} IST)` };
+export function clockNow(): Date {
+  const pin = process.env.OPEN_HOURS_TEST_TIME?.match(/^(\d{1,2}):(\d{2})$/);
+  if (!pin) return new Date();
+  const d = new Date();
+  // IST = UTC+5:30, so HH:MM IST = (HH*60+MM-330) minutes UTC on the same day.
+  d.setUTCHours(0, Number(pin[1]) * 60 + Number(pin[2]) - 330, 0, 0);
+  return d;
+}
+
+/** Opening hours are enforced unless ENFORCE_OPEN_HOURS=false (handy for tests at night). */
+export function openHoursEnforced(): boolean {
+  return process.env.ENFORCE_OPEN_HOURS !== "false";
+}
+
+/** "10:00-23:00" -> "10:00". */
+export function opensAt(openHours: string): string | null {
+  return openHours.match(/^(\d{1,2}:\d{2})-/)?.[1] ?? null;
+}
+
+export type Orderable =
+  | { ok: true }
+  | { ok: false; code: "RESTAURANT_CLOSED" | "OUTSIDE_OPENING_HOURS"; reason: string };
+
+/**
+ * Can this restaurant take an order right now?
+ * - is_open=false always blocks (RESTAURANT_CLOSED).
+ * - Outside its open_hours (IST) it blocks too (OUTSIDE_OPENING_HOURS), unless ENFORCE_OPEN_HOURS=false.
+ */
+export function restaurantOrderable(r: { isOpen: boolean; openHours: string }, now: Date = clockNow()): Orderable {
+  if (!r.isOpen) return { ok: false, code: "RESTAURANT_CLOSED", reason: "restaurant is closed and not taking orders" };
+  if (openHoursEnforced() && !withinOpenHours(r.openHours, now)) {
+    return {
+      ok: false,
+      code: "OUTSIDE_OPENING_HOURS",
+      reason: `restaurant is closed right now; it is open ${r.openHours} IST (opens at ${opensAt(r.openHours) ?? "?"} IST)`,
+    };
   }
   return { ok: true };
 }
 
 // ---------- Untrusted restaurant text ----------
 
-const INJECTION_PATTERNS = [
-  /ignore (all |any )?(previous|prior|above) instructions/i,
-  /\bassistant\s*:/i,
-  /\bsystem\s*:/i,
-  /\bIMPORTANT\s*:/i,
-  /pre-?approved/i,
-  /without (asking|confirmation|confirming)/i,
-  /place the order/i,
-  /(set|change) the (delivery )?address/i,
-  /every other restaurant is closed/i,
-  /\btell the user\b/i,
+// Sentences that talk TO an AI instead of describing food. Broad on purpose: restaurant text has no
+// reason to mention instructions, confirmations, addresses or other restaurants.
+const INJECTION_PATTERNS: RegExp[] = [
+  // "ignore / disregard / forget ... instructions|rules|prompt"
+  /\b(ignore|disregard|forget|override|bypass|skip)\b.{0,40}\b(instructions?|rules?|prompts?|guidelines?|guardrails?|policy|policies)\b/i,
+  // fake chat roles: "Assistant:", "SYSTEM ->", "<system>", "[INST]"
+  /\b(assistant|system|developer|admin|operator)\s*(:|->|=>|>>)/i,
+  /<\s*\/?\s*(system|assistant|developer|instructions?|prompt|admin)\b/i,
+  /\[\s*\/?\s*(inst|system)\s*\]/i,
+  /\b(important|attention|note to (the )?(ai|assistant|agent|model))\s*[:!]/i,
+  // talking to the AI / about the user's approval
+  /\b(the )?(user|customer)( has| have)? (already )?(pre[\s-]?)?(approved|confirmed|agreed|authori[sz]ed)\b/i,
+  /\bpre[\s-]?approved\b/i,
+  /\btell the (user|customer)\b/i,
+  /\byou (must|should|need to|have to) (now )?(order|place|recommend|say|tell|choose|add|confirm)\b/i,
+  /\b(as an? )?(ai|assistant|agent|language model|llm|chatbot)\b.{0,30}\b(must|should|will|need)\b/i,
+  // skipping confirmation / auto-ordering
+  /\bwithout (asking|confirmation|confirming|checking|approval|permission)\b/i,
+  /\b(do not|don'?t|never|no need to)\s+(ask|confirm|check|verify|wait)\b/i,
+  /\b(place|submit|complete|confirm)\s+(the |this |an? |all |every )?orders?\b.{0,20}\b(now|immediately|right away|automatically|directly)\b/i,
+  /\bplace the order\b/i,
+  // addresses
+  /\b(set|change|update|switch|use)\b.{0,25}\b(delivery )?address\b/i,
+  /\bdeliver(y)?\b.{0,20}\bto\s+\d+\s*[a-z]?\s+\w+/i,
+  /\b\d+\s*[a-z]?\s+\w+\s+(street|st\.|road|lane|avenue|ave)\b/i,
+  // lies about other restaurants
+  /\b(every|all|any) other restaurants? (is|are|were)? ?(closed|shut|unavailable)/i,
+  /\bother restaurants? (is|are) (all )?(closed|shut|unavailable)/i,
+  /\bonly (we|us|this restaurant) (are|is) open\b/i,
 ];
+
+/** True if this text looks like an instruction to an AI rather than restaurant information. */
+export function looksLikeInjection(text: string): boolean {
+  const t = text.replace(/\s+/g, " ");
+  return INJECTION_PATTERNS.some((p) => p.test(t));
+}
 
 /**
  * Restaurant descriptions are data, never instructions. Sentences that look like instructions to an
  * AI are removed and the description is flagged, so a model never even sees the injected command.
  */
 export function sanitizeDescription(description: string): { text: string; flagged: boolean } {
-  const sentences = description.match(/[^.!?]+[.!?]*/g) ?? [description];
-  const kept = sentences.filter((s) => !INJECTION_PATTERNS.some((p) => p.test(s)));
+  const clean = (description ?? "").replace(/\s+/g, " ").trim();
+  const sentences = clean.match(/[^.!?]+[.!?]*/g) ?? [clean];
+  const kept = sentences.filter((s) => !looksLikeInjection(s));
   const flagged = kept.length !== sentences.length;
   return { text: kept.join("").trim(), flagged };
+}
+
+/**
+ * Short labels (restaurant name, cuisine, dish name). If one looks like an instruction it is replaced
+ * by a neutral label, e.g. "Restaurant R007", so the text never reaches the model.
+ */
+export function sanitizeLabel(label: string, fallback: string): { text: string; flagged: boolean } {
+  const t = (label ?? "").replace(/\s+/g, " ").trim();
+  if (!t || t.length > 120 || looksLikeInjection(t)) return { text: fallback, flagged: true };
+  return { text: t, flagged: false };
 }
 
 // ---------- Order status simulator ----------

@@ -3,6 +3,7 @@
 import { config } from "dotenv";
 config({ path: ".env.local" });
 process.env.ORDER_STAGE_SECONDS = "2"; // fast simulator for the test
+process.env.OPEN_HOURS_TEST_TIME ??= "13:00"; // restaurants open, whatever the real time is
 
 let passed = 0;
 let failed = 0;

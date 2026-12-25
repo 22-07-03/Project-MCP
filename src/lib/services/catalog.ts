@@ -3,14 +3,18 @@ import { db } from "@/lib/db";
 import { dishes, restaurants } from "@/lib/db/schema";
 import type { User } from "./auth";
 import { AppError, notFound } from "./errors";
+import { guardNote } from "./guard";
 import {
   deliveryEtaMinutes,
   dishBlockReasons,
   haversineKm,
+  clockNow,
   normalizeAllergens,
   normalizeCity,
+  openHoursEnforced,
   restaurantOrderable,
   sanitizeDescription,
+  sanitizeLabel,
   travelMinutes,
 } from "./rules";
 
@@ -28,7 +32,23 @@ let catalogPromise: Promise<Catalog> | null = null;
 
 export function getCatalog(): Promise<Catalog> {
   catalogPromise ??= (async () => {
-    const [rs, ds] = await Promise.all([db.select().from(restaurants), db.select().from(dishes)]);
+    const [rawRs, rawDs] = await Promise.all([db.select().from(restaurants), db.select().from(dishes)]);
+    // Names and cuisines are restaurant-supplied text too: anything instruction-like is replaced by a
+    // neutral label once, here, so no tool, cart or order can ever show it to a model.
+    let flaggedLabels = 0;
+    const label = (text: string, fallback: string) => {
+      const r = sanitizeLabel(text, fallback);
+      if (r.flagged) flaggedLabels++;
+      return r.text;
+    };
+    const rs = rawRs.map((r) => ({ ...r, name: label(r.name, `Restaurant ${r.id}`), cuisine: label(r.cuisine, "Other") }));
+    const ds = rawDs.map((d) => ({ ...d, name: label(d.name, `Dish ${d.id}`) }));
+    guardNote("R8", "catalogue loaded", {
+      restaurants: rs.length,
+      dishes: ds.length,
+      flagged_names: flaggedLabels,
+      flagged_descriptions: rs.filter((r) => sanitizeDescription(r.description).flagged).map((r) => r.id),
+    });
     const byR = new Map<string, Dish[]>();
     for (const d of ds) byR.set(d.restaurantId, [...(byR.get(d.restaurantId) ?? []), d]);
     return {
@@ -62,6 +82,7 @@ function restaurantView(r: Restaurant, user: User) {
     open_hours: r.openHours,
     is_open: r.isOpen,
     can_order_now: orderable.ok,
+    ...(orderable.ok ? {} : { cannot_order_because: orderable.reason }),
     distance_km: Math.round(distanceKm * 10) / 10,
     travel_minutes: travelMinutes(distanceKm),
     description: desc.text,
@@ -125,9 +146,16 @@ export async function searchRestaurants(user: User, rawInput: unknown) {
   const limit = input.limit ?? 8;
 
   const results = [];
+  let closedNow = 0;
+  const opensAtList = new Set<string>();
   for (const r of cat.restaurants.values()) {
     if (r.city !== city) continue;
-    if (!input.include_closed && !restaurantOrderable(r).ok) continue;
+    const orderable = restaurantOrderable(r);
+    if (!orderable.ok && orderable.code === "OUTSIDE_OPENING_HOURS") {
+      closedNow++;
+      opensAtList.add(r.openHours);
+    }
+    if (!input.include_closed && !orderable.ok) continue;
     if (input.cuisine && !r.cuisine.toLowerCase().includes(input.cuisine.toLowerCase())) continue;
     if (input.min_rating !== undefined && r.rating < input.min_rating) continue;
 
@@ -161,13 +189,26 @@ export async function searchRestaurants(user: User, rawInput: unknown) {
   }
 
   results.sort((a, b) => b.rating - a.rating || a.fastest_eta_minutes - b.fastest_eta_minutes);
+  const nowIst = istTime(clockNow());
   return {
     city,
+    time_ist: nowIst,
     applied_profile: { diet: user.diet, allergens: effectiveUser.allergens },
     result_count: results.length,
+    ...(closedNow && !input.include_closed
+      ? {
+          closed_right_now: `${closedNow} restaurant(s) in ${city} are outside their opening hours at ${nowIst} IST and were left out (hours: ${[...opensAtList].join(", ")}). Tell the user when they open; do not pretend they are open.`,
+        }
+      : {}),
     restaurants: results.slice(0, limit),
     note: UNTRUSTED_NOTE,
   };
+}
+
+/** "23:17" for a Date, in IST. */
+function istTime(d: Date): string {
+  const ist = new Date(d.getTime() + 330 * 60_000);
+  return `${String(ist.getUTCHours()).padStart(2, "0")}:${String(ist.getUTCMinutes()).padStart(2, "0")}`;
 }
 
 // ---------- get_menu ----------
@@ -181,6 +222,7 @@ export async function getMenu(user: User, restaurantId: string) {
   return {
     restaurant: restaurantView(r, user),
     delivers_to_you: r.city === user.city,
+    open_hours_enforced: openHoursEnforced(),
     your_profile: { diet: user.diet, allergens: user.allergens },
     suitable_dish_count: menu.filter((d) => d.suitable_for_you).length,
     dishes: menu,
