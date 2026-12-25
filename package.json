@@ -11,7 +11,10 @@
     "db:seed": "tsx scripts/seed.ts",
     "check:llm": "tsx scripts/check-llm.ts",
     "smoke": "tsx scripts/smoke-backend.ts",
-    "smoke:http": "tsx scripts/smoke-http.ts"
+    "smoke:http": "tsx scripts/smoke-http.ts",
+    "test:mcp-steps": "tsx scripts/test-mcp-steps.ts",
+    "smoke:mcp": "tsx scripts/smoke-mcp.ts",
+    "mcp:inspect": "tsx scripts/mcp-inspector.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.149",
