@@ -15,7 +15,9 @@
     "test:mcp-steps": "tsx scripts/test-mcp-steps.ts",
     "smoke:mcp": "tsx scripts/smoke-mcp.ts",
     "mcp:inspect": "tsx scripts/mcp-inspector.ts",
-    "test:guardrails": "tsx scripts/test-guardrails.ts"
+    "test:guardrails": "tsx scripts/test-guardrails.ts",
+    "test:genie": "tsx scripts/test-genie.ts",
+    "genie:convos": "tsx scripts/genie-conversations.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.149",

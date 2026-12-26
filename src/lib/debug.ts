@@ -43,6 +43,8 @@ function safeJson(data: unknown): string {
   }
 }
 
+export type Logger = ReturnType<typeof createLogger>;
+
 export function createLogger(scope: string) {
   return {
     /** Only printed when debug is enabled. */

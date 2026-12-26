@@ -9,7 +9,8 @@ import { CITY_CENTERS, type Diet, normalizeAllergens, normalizeCity, normalizeDi
 
 export type User = typeof users.$inferSelect & { diet: Diet };
 
-export const SESSION_COOKIE = "twiggy_token";
+export { SESSION_COOKIE } from "@/lib/session-cookie";
+import { SESSION_COOKIE } from "@/lib/session-cookie";
 
 const hashToken = (raw: string) => createHash("sha256").update(raw).digest("hex");
 
@@ -138,16 +139,23 @@ export async function createEvalUser(input: unknown): Promise<{ user: User; toke
 
 export async function updateProfile(user: User, input: unknown): Promise<User> {
   const p = parseOrThrow(profileSchema.partial(), input);
+  // Only change the fields the caller actually SENT. profileSchema gives allergens/budget
+  // defaults ([] / 500), and .partial() still applies them, so `p.allergens` is [] even when
+  // allergens were not sent: trusting it would silently WIPE the user's allergies.
+  const raw = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+  const sent = (k: keyof typeof p) => raw[k] !== undefined && raw[k] !== null;
+  const movedCity = sent("city") && p.city !== user.city;
   const merged = parseOrThrow(profileSchema, {
-    name: p.name ?? user.name,
-    city: p.city ?? user.city,
-    diet: p.diet ?? user.diet,
-    allergens: p.allergens ?? user.allergens,
-    budget: p.budget ?? user.budget,
-    address: p.address ?? user.addressText,
-    // moving city without new coordinates resets to the new city's centre
-    lat: p.lat ?? (p.city && p.city !== user.city ? undefined : user.lat),
-    lng: p.lng ?? (p.city && p.city !== user.city ? undefined : user.lng),
+    name: sent("name") ? p.name : user.name,
+    city: sent("city") ? p.city : user.city,
+    diet: sent("diet") ? p.diet : user.diet,
+    allergens: sent("allergens") ? p.allergens : user.allergens,
+    budget: sent("budget") ? p.budget : user.budget,
+    // moving city without a new address/coordinates resets both to the new city's centre
+    // (otherwise a user moved to Mumbai would still read "Bengaluru city centre")
+    address: p.address || (movedCity ? undefined : user.addressText),
+    lat: p.lat ?? (movedCity ? undefined : user.lat),
+    lng: p.lng ?? (movedCity ? undefined : user.lng),
   });
   const [updated] = await db.update(users).set(profileToRow(merged)).where(eq(users.id, user.id)).returning();
   return updated as User;

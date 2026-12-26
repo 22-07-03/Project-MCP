@@ -14,6 +14,7 @@ export const RULES = {
   R3: "restaurant closed / opening hours",
   R4: "delivery city",
   R5: "confirmation id",
+  R5b: "user said yes (Genie only)",
   R6: "high value (> Rs 2000)",
   R7: "budget",
   R8: "untrusted restaurant text",
