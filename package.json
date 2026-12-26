@@ -21,7 +21,9 @@
     "evals:feasibility": "tsx scripts/evals/feasibility.ts",
     "evals": "tsx scripts/evals/run-evals.ts",
     "test:evals": "tsx scripts/test-evals.ts",
-    "evals:report": "tsx scripts/evals/regrade.ts"
+    "evals:report": "tsx scripts/evals/regrade.ts",
+    "check:env": "tsx scripts/check-env.ts",
+    "db:clean-test-data": "tsx scripts/db-clean.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.149",

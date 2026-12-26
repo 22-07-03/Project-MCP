@@ -70,7 +70,7 @@ export const profileSchema = z.object({
   name: z.string().trim().min(1).max(80).optional(),
   city: citySchema,
   diet: dietSchema,
-  allergens: z.array(z.string()).max(20).default([]).transform(normalizeAllergens),
+  allergens: z.array(z.string().max(40)).max(20).default([]).transform(normalizeAllergens),
   budget: z.coerce.number().int().min(50).max(100_000).default(500),
   address: z.string().trim().max(300).optional(),
   lat: z.number().min(-90).max(90).optional(),

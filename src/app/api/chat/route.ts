@@ -16,12 +16,14 @@ const log = createLogger("genie:route");
 // A turn is a few model steps of ~5-7 s each on the free tier. Give it room.
 export const maxDuration = 60;
 
+// The whole chat (with tool results) is sent each turn; Vercel itself caps bodies at 4.5 MB.
+const MAX_CHAT_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_MESSAGES_IN_BODY = 200; // the agent keeps the last 40; this just bounds the request
 
 export async function POST(req: Request) {
   try {
     const user = await requireUser(req);
-    const body = (await readJson(req)) as { messages?: unknown };
+    const body = (await readJson(req, MAX_CHAT_BODY_BYTES)) as { messages?: unknown };
     if (!Array.isArray(body?.messages) || body.messages.length === 0) {
       throw new AppError("INVALID_INPUT", "Send { messages: [...] } with at least one message.");
     }

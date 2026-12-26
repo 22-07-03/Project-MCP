@@ -8,9 +8,26 @@ export function errorResponse(e: unknown): Response {
   return Response.json({ error: { code: "INTERNAL", message: "Something went wrong." } }, { status: 500 });
 }
 
-export async function readJson(req: Request): Promise<unknown> {
+/** Default size limit for a JSON body. Profiles, logins and cart edits are a few hundred bytes. */
+export const MAX_JSON_BYTES = 64 * 1024;
+
+/**
+ * Reads a JSON body, refusing bodies over `maxBytes` (413) before parsing them, since some
+ * routes (e.g. /api/eval/token) are open to anyone on the internet.
+ */
+export async function readJson(req: Request, maxBytes = MAX_JSON_BYTES): Promise<unknown> {
+  const tooLarge = () =>
+    new AppError("BODY_TOO_LARGE", `Request body is too large (max ${Math.round(maxBytes / 1024)} KB).`, 413);
+  const declared = Number(req.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
+  let text: string;
   try {
-    const text = await req.text();
+    text = await req.text();
+  } catch {
+    throw new AppError("INVALID_JSON", "Request body must be valid JSON.");
+  }
+  if (Buffer.byteLength(text) > maxBytes) throw tooLarge();
+  try {
     return text ? JSON.parse(text) : {};
   } catch {
     throw new AppError("INVALID_JSON", "Request body must be valid JSON.");

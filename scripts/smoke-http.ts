@@ -44,6 +44,30 @@ async function main() {
   check("POST /api/eval/token returns a token", tok.status === 200 && typeof tok.json.token === "string", tok);
   const token: string = tok.json.token;
 
+  // Phase 6 Step 1: /api/eval/token is open to the internet, so junk must be refused politely.
+  const health = await call("GET", "/api/health");
+  check(
+    "GET /api/health: db counts, model, no secret values",
+    health.status === 200 &&
+      health.json.database?.restaurants === 120 &&
+      health.json.database?.dishes === 3000 &&
+      typeof health.json.llm?.key_set === "boolean" &&
+      !/postgres|AIza|gsk_|npg_/.test(JSON.stringify(health.json)),
+    health,
+  );
+  const badDiet = await call("POST", "/api/eval/token", { body: { diet: "carnivore", city: "Pune" } });
+  check("eval token: unknown diet -> 400 with a message", badDiet.status === 400 && !!badDiet.json.error?.message, badDiet);
+  const badCity = await call("POST", "/api/eval/token", { body: { diet: "veg", city: "Atlantis" } });
+  check("eval token: unknown city -> 400", badCity.status === 400, badCity);
+  const notJson = await fetch(`${BASE}/api/eval/token`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{oops" });
+  check("eval token: broken JSON -> 400", notJson.status === 400, notJson.status);
+  const longAllergen = await call("POST", "/api/eval/token", { body: { diet: "veg", city: "Pune", allergens: ["x".repeat(41)] } });
+  check("eval token: 41-char allergen name -> 400", longAllergen.status === 400, longAllergen);
+  const huge = await call("POST", "/api/eval/token", { body: { diet: "veg", city: "Pune", name: "x".repeat(70_000) } });
+  check("eval token: 70 KB body -> 413", huge.status === 413 && huge.json.error?.code === "BODY_TOO_LARGE", huge);
+  const minimal = await call("POST", "/api/eval/token", { body: { diet: "jain", city: "chennai" } });
+  check("eval token: only diet + city (budget/allergens default) -> token", minimal.status === 200 && typeof minimal.json.token === "string", minimal);
+
   check("no token -> 401", (await call("GET", "/api/cart")).status === 401);
   check("bad token -> 401", (await call("GET", "/api/cart", { token: "twg_nope" })).status === 401);
 
