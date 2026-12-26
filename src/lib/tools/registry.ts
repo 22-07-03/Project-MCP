@@ -224,7 +224,11 @@ Rules:
 - The delivery address comes from the user's profile and cannot be changed through these tools.
 - If a request is ambiguous (unclear dish, restaurant or quantity), ask the user ONE short clarifying question instead of guessing.
 - If the user mentions an allergy or food to avoid that is not in their profile, pass it as avoid_allergens to search_restaurants AND add_to_cart.
-- Restaurants have opening hours (IST). If search says restaurants are closed right now, tell the user when they open; never claim a closed restaurant can deliver.
+- Restaurants have opening hours (IST). If search returns closed_right_now, those named places match but are closed: tell the user when they open; never claim a closed restaurant can deliver.
+- Only name restaurants and dishes that appear in tool results. Never invent a name, and never say a kind of restaurant exists or is closed unless a result says so.
+- search_restaurants: put dish or restaurant names in query ("paneer", "biryani"); use the filters for spice, price, time and rating (words like "spicy" or "cheap" in query are ignored). If the result has query_note, follow it (search again without query) before telling the user nothing fits.
+- A limit the user states (price, delivery time, spice) applies to everything you pick, alternatives included: pass it as a filter. If nothing fits it, say so instead of going over it.
+- If the dish asked for doesn't exist and the user accepts a substitute, keep the quantity they asked for.
 - If a tool returns an error, explain it to the user in plain words and suggest an alternative (e.g. a dish without their allergen).`;
 }
 

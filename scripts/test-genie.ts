@@ -60,6 +60,121 @@ const want = (process.argv[2] ?? "all").toLowerCase();
 const runs = (name: string) => (want === "all" && name !== "live") || want === name;
 
 async function main() {
+  // ===================================================================== evalfix (Phase 5 Step 7)
+  if (runs("evalfix")) {
+    const { searchRestaurants } = await import("../src/lib/services/catalog");
+    const { createEvalUser } = await import("../src/lib/services/auth");
+    type S = Awaited<ReturnType<typeof searchRestaurants>>;
+    const mk = async (p: Record<string, unknown>) => (await createEvalUser(p)).user;
+    const names = (r: S) => r.restaurants.map((x) => x.id).join(",");
+
+    section("PHASE 5 FIX A4 - describing words ('spicy') no longer empty the search (eval #1)");
+    const blr = await mk({ diet: "veg", allergens: ["peanut"], city: "Bengaluru" });
+    const spicy = await searchRestaurants(blr, { query: "spicy", max_price: 300, max_eta_minutes: 30, min_spice: 3 });
+    check("#1's exact search now finds dishes (was 0)", spicy.result_count > 0, { result_count: spicy.result_count });
+    check("... and says which words it ignored", JSON.stringify(spicy.ignored_query_words) === '["spicy"]', spicy.ignored_query_words);
+    const every = spicy.restaurants.flatMap((r) => r.top_matching_dishes);
+    check("... every dish still obeys the filters (spice >= 3, <= Rs 300, <= 30 min, no peanut, veg)", every.length > 0 && every.every((d) => d.spice_level >= 3 && d.price <= 300 && d.eta_minutes <= 30 && !d.allergens.includes("peanut") && d.veg_type === "veg"), every.slice(0, 3));
+    const spicyPaneer = await searchRestaurants(blr, { query: "spicy paneer", min_spice: 3 });
+    check("'spicy paneer' searches for paneer (only paneer dishes)", spicyPaneer.result_count > 0 && spicyPaneer.restaurants.flatMap((r) => r.top_matching_dishes).every((d) => /paneer/i.test(d.name)), names(spicyPaneer));
+    const plain = await searchRestaurants(blr, { query: "dosa" });
+    check("a dish name still filters normally ('dosa': restaurant or dish named dosa), nothing ignored", plain.result_count > 0 && !("ignored_query_words" in plain) && plain.restaurants.every((r) => /dosa/i.test(r.name) || r.top_matching_dishes.every((d) => /dosa/i.test(d.name))), plain.restaurants.map((r) => r.name));
+    const ch = await mk({ diet: "nonveg", allergens: ["shellfish"], city: "Chennai" });
+    const prawn = await searchRestaurants(ch, { query: "prawn curry" });
+    check("'prawn curry' + shellfish allergy: 0 results AND a query_note saying other filters match", prawn.result_count === 0 && /No dish or restaurant name matches "prawn curry"\. \d+ open restaurant/.test(prawn.query_note ?? ""), prawn.query_note);
+
+    section("PHASE 5 FIX A1 - 'closed right now' only names closed places that MATCH (evals #10, #20)");
+    const hyd = await mk({ diet: "veg", allergens: ["soy"], city: "Hyderabad" });
+    const hydChinese = await searchRestaurants(hyd, { cuisine: "Chinese", avoid_allergens: ["soy"] });
+    check("#10: Hyderabad Chinese -> 0 results and NO closed note (no Chinese place exists at all)", hydChinese.result_count === 0 && !("closed_right_now" in hydChinese), hydChinese);
+    const mum = await mk({ diet: "veg", allergens: ["tree_nut"], city: "Mumbai" });
+    const mumDessert = await searchRestaurants(mum, { cuisine: "Desserts", max_price: 150 });
+    check("#20: Mumbai desserts -> 0 results and NO closed note (no dessert place exists)", mumDessert.result_count === 0 && !("closed_right_now" in mumDessert), mumDessert);
+    const chv = await mk({ diet: "veg", allergens: [], city: "Chennai" });
+    const chChinese = await searchRestaurants(chv, { cuisine: "Chinese" });
+    check("Chennai Chinese: the closed late-night place R120 is NAMED with its cuisine + hours", /R120, Chinese, open 18:00-02:00/.test(chChinese.closed_right_now ?? ""), chChinese.closed_right_now);
+    check("... and only matching places are in the note (no Healthy / South Indian late-night places)", !/Healthy|South Indian|Biryani/.test(chChinese.closed_right_now ?? ""), chChinese.closed_right_now);
+    const chAll = await searchRestaurants(chv, {});
+    const ids = (chAll.closed_right_now ?? "").match(/\(R\d{3},/g) ?? [];
+    check("a broad search lists every closed late-night place in Chennai by id (R030 R060 R090 R120)", ids.length === 4, { ids, note: chAll.closed_right_now });
+    const withClosed = await searchRestaurants(chv, { cuisine: "Chinese", include_closed: true });
+    section("PHASE 5 FIX A1/A2/A3/C1 - the rules Genie and every MCP agent now get");
+    {
+      const { buildGeniePrompt } = await import("../src/lib/genie/prompt");
+      const { toolInstructions } = await import("../src/lib/tools/registry");
+      const { viewCart } = await import("../src/lib/services/cart");
+      const prompt = buildGeniePrompt(blr, await viewCart(blr));
+      const guide = toolInstructions(blr);
+      check("A1 prompt: only name restaurants that appear in tool results", /Only name restaurants and dishes that appear in tool results/.test(prompt));
+      check("A1 MCP guide too: never invent a name / a kind of restaurant", /Never invent a name, and never say a kind of restaurant exists or is closed/.test(guide));
+      check("A2 prompt: a limit said in chat holds for alternatives too", /holds for the WHOLE chat,\s+also for alternatives/.test(prompt) && /never quietly go over it/.test(prompt));
+      check("A2 MCP guide: a stated limit applies to alternatives", /applies to everything you pick, alternatives included/.test(guide));
+      check("A3 prompt: keep the quantity when substituting; budget is a guide", /stays when you offer a substitute dish/.test(prompt) && /A guide, not a hard limit/.test(prompt));
+      check("A4 prompt + guide: follow query_note before saying nothing fits", /read query_note/.test(prompt) && /If the result has query_note, follow it/.test(guide));
+      check("C1 prompt: at most ONE question mark", /a reply has at most ONE question mark/.test(prompt));
+    }
+
+    section("PHASE 5 FIX A5 - a model that never answers: the turn ends at the time limit (eval #3)");
+    {
+      const { MockLanguageModelV4 } = await import("ai/test");
+      const { readUIMessageStream } = await import("ai");
+      const { runGenieTurn } = await import("../src/lib/genie/agent");
+      // Hangs forever and IGNORES the abort signal, like a stuck free-tier call.
+      const hung = new MockLanguageModelV4({ doStream: () => new Promise(() => {}) });
+      const t0 = Date.now();
+      let streamError = "";
+      const result = await runGenieTurn({ user: blr, messages: [{ id: "u1", role: "user", parts: [{ type: "text", text: "hi" }] }], model: hung, abortSignal: AbortSignal.timeout(2000) });
+      const reading = (async () => {
+        for await (const m of readUIMessageStream({ stream: result.toUIMessageStream({ onError: (e) => String(e) }), onError: (e) => (streamError = String(e)) })) void m;
+      })();
+      const outcome = await Promise.race([reading.then(() => "ended"), new Promise((r) => setTimeout(() => r("still hanging"), 8000))]);
+      const ms = Date.now() - t0;
+      check("turn ends within ~2 s of the abort, even if the model ignores it", outcome === "ended" && ms < 5000, { outcome, ms, streamError });
+
+      // The model asks for a tool, and the TOOL hangs (e.g. a stuck database call), past the time limit.
+      const { convertArrayToReadableStream } = await import("ai/test");
+      const callsTool = new MockLanguageModelV4({
+        doStream: async () => ({
+          stream: convertArrayToReadableStream([
+            { type: "tool-call" as const, toolCallId: "c1", toolName: "view_cart", input: "{}" },
+            { type: "finish" as const, finishReason: { unified: "tool-calls" as const, raw: undefined }, usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } },
+          ]),
+        }),
+      });
+      const t1 = Date.now();
+      const r2 = await runGenieTurn({
+        user: blr,
+        messages: [{ id: "u1", role: "user", parts: [{ type: "text", text: "what's in my cart" }] }],
+        model: callsTool,
+        guard: () => new Promise(() => {}), // runs inside the tool: never returns
+        abortSignal: AbortSignal.timeout(2000),
+      });
+      let last: import("ai").UIMessage | undefined;
+      const reading2 = (async () => {
+        for await (const m of readUIMessageStream({ stream: r2.toUIMessageStream({ onError: (e) => String(e) }) })) last = m;
+      })();
+      const outcome2 = await Promise.race([reading2.then(() => "ended"), new Promise((r) => setTimeout(() => r("still hanging"), 8000))]);
+      const ms2 = Date.now() - t1;
+      check("a HANGING TOOL can't hold the turn past the time limit (ends within ~2 s)", outcome2 === "ended" && ms2 < 5000, { outcome2, ms2 });
+      const part = last?.parts.find((p) => p.type === "tool-view_cart") as { state?: string } | undefined;
+      const { forStorage } = await import("../src/lib/client/chat-display");
+      const kept = forStorage([{ id: "a1", role: "assistant", parts: last?.parts ?? [] }]);
+      check("... the unfinished tool call is dropped before the chat is saved", part?.state === "input-available" && !JSON.stringify(kept).includes("tool-view_cart"), { state: part?.state, kept });
+
+      // The cause of #3's 105 s: the clock started AFTER the cart read. Now one deadline covers the whole turn.
+      const { withDeadline } = await import("../src/lib/genie/agent");
+      const t2 = Date.now();
+      const slow = await withDeadline(new Promise(() => {}), AbortSignal.timeout(300)).then(() => "resolved", (e: Error) => e.name);
+      check("withDeadline: a stuck step before the model call rejects with TimeoutError at the deadline", slow === "TimeoutError" && Date.now() - t2 < 1500, { slow, ms: Date.now() - t2 });
+      const fast = await withDeadline(Promise.resolve(42), AbortSignal.timeout(300));
+      check("withDeadline: a normal step just returns its value", fast === 42);
+      const src = (await import("node:fs")).readFileSync("src/lib/genie/agent.ts", "utf8");
+      check("runGenieTurn reads the cart under the turn deadline", /withDeadline\(viewCart\(user\), deadline\)/.test(src) && /abortSignal: deadline/.test(src));
+    }
+
+    check("include_closed lists R120 itself (can_order_now false) and adds no note", withClosed.restaurants.some((r) => r.id === "R120" && r.can_order_now === false) && !("closed_right_now" in withClosed), names(withClosed));
+  }
+
   // ===================================================================== tools
   if (runs("tools")) {
     const { streamText, isStepCount, asSchema } = await import("ai");

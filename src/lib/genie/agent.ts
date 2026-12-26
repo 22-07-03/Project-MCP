@@ -56,8 +56,27 @@ export function lastUserText(messages: UIMessage[]): string {
     .join("\n");
 }
 
+/**
+ * Resolve `p`, or reject as soon as `signal` aborts (TimeoutError for a deadline). Used for the work
+ * BEFORE the model call: a stuck database read there must count against the turn's time limit too
+ * (Phase 5 eval #3: a slow cart read + a full 55 s model budget = a 105 s turn).
+ */
+export function withDeadline<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    p.then(
+      (v) => (signal.removeEventListener("abort", onAbort), resolve(v)),
+      (e) => (signal.removeEventListener("abort", onAbort), reject(e)),
+    );
+  });
+}
+
 export async function runGenieTurn(opts: GenieTurnOptions) {
   const started = Date.now();
+  // ONE deadline for the whole turn, started now: database reads before the model call count too.
+  const deadline = AbortSignal.any([AbortSignal.timeout(TURN_TIMEOUT_MS), ...(opts.abortSignal ? [opts.abortSignal] : [])]);
   const { model, id: modelId } = opts.model ? { model: opts.model, id: opts.modelId ?? "custom" } : genieModel();
   const user = opts.user;
   const history = opts.messages.slice(-MAX_HISTORY);
@@ -65,7 +84,7 @@ export async function runGenieTurn(opts: GenieTurnOptions) {
   const toolCalls: GenieToolCall[] = [];
   const guard = withSearchCap(opts.guard ?? yesGate(user, history));
   const tools = genieTools(user, { guard, onCall: (c) => toolCalls.push(c) });
-  const cart = await viewCart(user);
+  const cart = await withDeadline(viewCart(user), deadline);
   const system = buildGeniePrompt(user, cart, opts.now);
   const messages = await convertToModelMessages(history, { tools, ignoreIncompleteToolCalls: true });
 
@@ -84,7 +103,7 @@ export async function runGenieTurn(opts: GenieTurnOptions) {
     tools,
     stopWhen: isStepCount(MAX_STEPS),
     maxRetries: 2, // 429 / 503 from the free tier: retried with backoff by the SDK
-    abortSignal: AbortSignal.any([AbortSignal.timeout(TURN_TIMEOUT_MS), ...(opts.abortSignal ? [opts.abortSignal] : [])]),
+    abortSignal: deadline,
     onFinish: (event) => {
       const info: GenieTurnInfo = {
         model: modelId,
@@ -144,6 +163,11 @@ export function describeLlmError(error: unknown): { user: string; log: string } 
       return { user: "The AI service is overloaded right now. Please try again in a moment.", log: `${status} ${inner.message}` };
     if (status === 401 || status === 403 || status === 400)
       return { user: "Genie can't reach its AI service (configuration problem). Please try again later.", log: `${status} ${inner.message}` };
+    // Any other status (e.g. 404 unknown model): the message can be empty, so log the body too.
+    return {
+      user: "Something went wrong while Genie was thinking. Please try again.",
+      log: `${status ?? "?"} ${inner.message || (inner.responseBody ?? "").replace(/\s+/g, " ").slice(0, 200)}`,
+    };
   }
   const msg = inner instanceof Error ? inner.message : String(inner);
   const name = inner instanceof Error ? inner.name : "";

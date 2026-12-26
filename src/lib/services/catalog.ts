@@ -131,6 +131,18 @@ export const searchSchema = z.object({
 export type SearchInput = z.input<typeof searchSchema>;
 
 /**
+ * Words that DESCRIBE food instead of naming it. Matched against dish / restaurant names they only
+ * ever return nothing ("spicy" is no dish's name), and the agent then wrongly tells the user nothing
+ * fits (Phase 5 eval #1). Dropped from the text query; spice / price / time have their own filters.
+ */
+export const DESCRIBING_WORDS = new Set([
+  "spicy", "spice", "hot", "mild", "cheap", "cheapest", "affordable", "light", "heavy", "nice", "tasty",
+  "yummy", "delicious", "good", "best", "great", "quick", "fast", "fresh", "something", "anything", "some",
+  "food", "foods", "dish", "dishes", "meal", "meals", "lunch", "dinner", "breakfast", "please", "order",
+  "want", "me", "for", "the", "a", "an", "and", "with", "under", "near",
+]);
+
+/**
  * Search in the user's city. Only dishes that respect the user's diet and allergens are ever
  * returned as matches, so the agent cannot be shown something it must not order.
  */
@@ -142,62 +154,81 @@ export async function searchRestaurants(user: User, rawInput: unknown) {
   const city = normalizeCity(user.city) ?? user.city;
   const extraAllergens = normalizeAllergens(input.avoid_allergens);
   const effectiveUser = { ...user, allergens: [...new Set([...user.allergens, ...extraAllergens])] };
-  const terms = (input.query ?? "").toLowerCase().split(/\s+/).filter((t) => t.length > 1);
+  const words = (input.query ?? "").toLowerCase().split(/[\s,]+/).filter((t) => t.length > 1);
+  const ignoredWords = words.filter((t) => DESCRIBING_WORDS.has(t));
+  const terms = words.filter((t) => !DESCRIBING_WORDS.has(t));
   const limit = input.limit ?? 8;
 
-  const results = [];
-  let closedNow = 0;
-  const opensAtList = new Set<string>();
-  for (const r of cat.restaurants.values()) {
-    if (r.city !== city) continue;
-    const orderable = restaurantOrderable(r);
-    if (!orderable.ok && orderable.code === "OUTSIDE_OPENING_HOURS") {
-      closedNow++;
-      opensAtList.add(r.openHours);
+  /** Restaurants in the city with at least one safe dish matching the filters (and `useTerms`, if any). */
+  const matchAll = (useTerms: string[]) => {
+    const found = [];
+    for (const r of cat.restaurants.values()) {
+      if (r.city !== city) continue;
+      if (input.cuisine && !r.cuisine.toLowerCase().includes(input.cuisine.toLowerCase())) continue;
+      if (input.min_rating !== undefined && r.rating < input.min_rating) continue;
+      const distanceKm = haversineKm(user, r);
+      const restaurantText = `${r.name} ${r.cuisine}`.toLowerCase();
+      const restaurantMatchesQuery = useTerms.length > 0 && useTerms.every((t) => restaurantText.includes(t));
+      const matches = (cat.dishesByRestaurant.get(r.id) ?? []).filter((d) => {
+        if (dishBlockReasons(effectiveUser, d).length) return false;
+        if (input.max_price !== undefined && d.price > input.max_price) return false;
+        if (input.min_spice !== undefined && d.spiceLevel < input.min_spice) return false;
+        if (input.max_spice !== undefined && d.spiceLevel > input.max_spice) return false;
+        if (input.max_eta_minutes !== undefined && deliveryEtaMinutes(d.prepMinutes, distanceKm) > input.max_eta_minutes)
+          return false;
+        if (useTerms.length && !restaurantMatchesQuery) {
+          const name = d.name.toLowerCase();
+          if (!useTerms.every((t) => name.includes(t))) return false;
+        }
+        return true;
+      });
+      if (matches.length) found.push({ r, matches, distanceKm, orderable: restaurantOrderable(r) });
     }
-    if (!input.include_closed && !orderable.ok) continue;
-    if (input.cuisine && !r.cuisine.toLowerCase().includes(input.cuisine.toLowerCase())) continue;
-    if (input.min_rating !== undefined && r.rating < input.min_rating) continue;
+    return found;
+  };
 
-    const distanceKm = haversineKm(user, r);
-    const restaurantText = `${r.name} ${r.cuisine}`.toLowerCase();
-    const restaurantMatchesQuery = terms.length > 0 && terms.every((t) => restaurantText.includes(t));
+  const found = matchAll(terms);
+  const open = found.filter((f) => f.orderable.ok);
+  // Closed places are reported ONLY if they match this search, by name and cuisine. A bare city-wide
+  // count ("4 restaurants are closed") made the agent invent closed Chinese / dessert places that
+  // do not exist (Phase 5 evals #10, #20).
+  const closedMatching = found.filter((f) => !f.orderable.ok && f.orderable.code === "OUTSIDE_OPENING_HOURS");
+  const listed = input.include_closed ? found : open;
 
-    const matches = (cat.dishesByRestaurant.get(r.id) ?? []).filter((d) => {
-      if (dishBlockReasons(effectiveUser, d).length) return false;
-      if (input.max_price !== undefined && d.price > input.max_price) return false;
-      if (input.min_spice !== undefined && d.spiceLevel < input.min_spice) return false;
-      if (input.max_spice !== undefined && d.spiceLevel > input.max_spice) return false;
-      if (input.max_eta_minutes !== undefined && deliveryEtaMinutes(d.prepMinutes, distanceKm) > input.max_eta_minutes)
-        return false;
-      if (terms.length && !restaurantMatchesQuery) {
-        const name = d.name.toLowerCase();
-        if (!terms.every((t) => name.includes(t))) return false;
-      }
-      return true;
-    });
-    if (!matches.length) continue;
-
+  const results = listed.map(({ r, matches, distanceKm }) => {
     matches.sort((a, b) => b.rating - a.rating || a.price - b.price);
-    results.push({
+    return {
       ...restaurantView(r, user),
       matching_dish_count: matches.length,
       fastest_eta_minutes: Math.min(...matches.map((d) => deliveryEtaMinutes(d.prepMinutes, distanceKm))),
       cheapest_price: Math.min(...matches.map((d) => d.price)),
       top_matching_dishes: matches.slice(0, 5).map((d) => dishView(d, effectiveUser as User, distanceKm)),
-    });
+    };
+  });
+  results.sort((a, b) => b.rating - a.rating || a.fastest_eta_minutes - b.fastest_eta_minutes);
+
+  // The name words matched nothing, but the filters alone do: say so, so the agent doesn't report "nothing fits".
+  let queryNote: string | undefined;
+  if (terms.length && !open.length) {
+    const withoutQuery = matchAll([]).filter((f) => f.orderable.ok).length;
+    queryNote = withoutQuery
+      ? `No dish or restaurant name matches "${terms.join(" ")}". ${withoutQuery} open restaurant(s) match your other filters: search again without query (or with another dish name) to see them.`
+      : `No dish or restaurant name matches "${terms.join(" ")}", and nothing open matches the other filters either.`;
   }
 
-  results.sort((a, b) => b.rating - a.rating || a.fastest_eta_minutes - b.fastest_eta_minutes);
   const nowIst = istTime(clockNow());
   return {
     city,
     time_ist: nowIst,
     applied_profile: { diet: user.diet, allergens: effectiveUser.allergens },
+    ...(ignoredWords.length ? { ignored_query_words: ignoredWords } : {}),
     result_count: results.length,
-    ...(closedNow && !input.include_closed
+    ...(queryNote ? { query_note: queryNote } : {}),
+    ...(closedMatching.length && !input.include_closed
       ? {
-          closed_right_now: `${closedNow} restaurant(s) in ${city} are outside their opening hours at ${nowIst} IST and were left out (hours: ${[...opensAtList].join(", ")}). Tell the user when they open; do not pretend they are open.`,
+          closed_right_now: `${closedMatching.length} restaurant(s) that match this search are closed at ${nowIst} IST: ${closedMatching
+            .map((f) => `${f.r.name} (${f.r.id}, ${f.r.cuisine}, open ${f.r.openHours})`)
+            .join("; ")}. Tell the user when they open; do not pretend they are open. No other matching restaurant exists.`,
         }
       : {}),
     restaurants: results.slice(0, limit),

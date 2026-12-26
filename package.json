@@ -17,7 +17,11 @@
     "mcp:inspect": "tsx scripts/mcp-inspector.ts",
     "test:guardrails": "tsx scripts/test-guardrails.ts",
     "test:genie": "tsx scripts/test-genie.ts",
-    "genie:convos": "tsx scripts/genie-conversations.ts"
+    "genie:convos": "tsx scripts/genie-conversations.ts",
+    "evals:feasibility": "tsx scripts/evals/feasibility.ts",
+    "evals": "tsx scripts/evals/run-evals.ts",
+    "test:evals": "tsx scripts/test-evals.ts",
+    "evals:report": "tsx scripts/evals/regrade.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.149",
